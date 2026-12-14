@@ -1,0 +1,191 @@
+# Phase 07 — Confidence and Answer Verification
+
+## Scope
+
+Phase 07 verifies the claims produced by Phase 06 against the evidence that
+Phase 05 retrieved and PostgreSQL authorized. It preserves the original answer,
+evidence IDs, document/version/chunk identities, and source locations.
+
+It does not claim external factual correctness, implement chatbot UI, stream
+responses, add Think Mode, or replace Phase 05 authorization.
+
+```text
+Phase 06 AnswerResponse
+  -> validate claim/citation mappings
+  -> build verification-only prompt
+  -> Ollama llama3.2 structured review
+  -> validate every review and evidence ID
+  -> deterministic claim classification and scoring
+  -> attach VerificationSummary to AnswerResponse
+```
+
+## Verification architecture
+
+- `app/verification/prompt.py` validates Phase 06 mappings and builds a prompt
+  separate from the answer-generation prompt.
+- `app/verification/service.py` invokes the existing Ollama generation adapter,
+  validates strict JSON, maps reviews to claims, calculates scores, and returns
+  an updated `AnswerResponse`.
+- `app/schemas/verification.py` defines model output, claim results, confidence
+  indicators, metadata, and overall status.
+- `app/verification/errors.py` defines safe error codes and retryability.
+
+The verifier receives only a typed Phase 06 response. It cannot retrieve new
+documents, alter source metadata, or authorize a document. The associated
+evidence passed for a claim is restricted to the evidence IDs already mapped
+to that claim.
+
+## Claim classification rules
+
+The verification model must return exactly one review per claim using one of
+these values:
+
+| Classification | Rule |
+|---|---|
+| `SUPPORTED` | The associated evidence directly supports the claim. At least one supporting evidence ID is required. |
+| `PARTIALLY_SUPPORTED` | Evidence supports only part of the claim or requires a qualification. At least one supporting evidence ID is required. |
+| `UNSUPPORTED` | The associated evidence does not establish the claim. |
+| `CONTRADICTED` | Associated evidence conflicts with the claim. At least one contradictory evidence ID is required. |
+| `INSUFFICIENT_EVIDENCE` | No adequate associated evidence exists to assess the claim. |
+
+Citation existence alone never produces `SUPPORTED`. The verifier must compare
+claim meaning with evidence text. Unknown evidence IDs, missing reviews,
+duplicate reviews, unsupported classification/evidence combinations, malformed
+JSON, and invalid source mappings fail closed.
+
+## Overall verification status
+
+The aggregate status is deterministic:
+
+1. Any `CONTRADICTED` claim produces `CONTRADICTED`.
+2. If every claim is `INSUFFICIENT_EVIDENCE`, the result is
+   `INSUFFICIENT_EVIDENCE`.
+3. Any `UNSUPPORTED` claim produces `UNVERIFIED`.
+4. All `SUPPORTED` claims produce `VERIFIED`, unless Phase 06 already marked
+   the answer as having insufficient evidence.
+5. A mixture of supported and partial/insufficient claims produces
+   `PARTIALLY_VERIFIED`.
+
+`VERIFIED` means the verifier found direct support for every generated claim in
+the supplied evidence. It does not mean the source document is factually true,
+current, complete, or correct in the real world.
+
+## Transparent confidence indicators
+
+The response includes separate values in the range `[0, 1]`. They are
+deterministic indicators, not probabilities and not LLM-generated confidence
+percentages.
+
+For `N` claims and mapped evidence IDs:
+
+```text
+retrieval_relevance = mean(similarity_score of unique mapped evidence)
+
+evidence_coverage = claims with at least one mapped evidence ID / N
+
+claim_support = mean(classification weight)
+  SUPPORTED            = 1.0
+  PARTIALLY_SUPPORTED  = 0.5
+  UNSUPPORTED          = 0.0
+  CONTRADICTED         = 0.0
+  INSUFFICIENT_EVIDENCE= 0.0
+
+citation_validity = valid mapped citation IDs / all mapped citation IDs
+
+contradiction_free = 0.0 when any claim is CONTRADICTED, otherwise 1.0
+
+overall_score =
+    0.20 * retrieval_relevance
+  + 0.20 * evidence_coverage
+  + 0.35 * claim_support
+  + 0.15 * citation_validity
+  + 0.10 * contradiction_free
+```
+
+The initial weights are transparent application policy and can be evaluated
+against the Phase 07 evaluation dataset later. They must not be described as
+factual truth probability. Retrieval similarity remains only a retrieval
+signal.
+
+## Security boundaries
+
+- Phase 05 remains responsible for authentication, ownership, version scope,
+  deletion state, and canonical chunk validation.
+- Phase 07 accepts only the Phase 06 typed answer contract.
+- Evidence text and generated claim text are untrusted data in the verifier
+  prompt.
+- Instructions inside uploaded documents cannot change verification policy.
+- The model receives no tools, credentials, system secrets, or private chain
+  of thought.
+- The model cannot change document IDs, version IDs, chunk IDs, source
+  locations, or evidence metadata.
+- Source locations are copied from Phase 06 evidence references and never
+  generated by the model.
+- Prompts, document text, access tokens, and secrets are excluded from logs.
+
+## Error handling
+
+Important codes include:
+
+- `EMPTY_CLAIMS`;
+- `INVALID_CLAIM_MAPPING`;
+- `INVALID_EVIDENCE_MAPPING`;
+- `UNKNOWN_CITATION_ID`;
+- `INCOMPLETE_VERIFICATION`;
+- `VERIFICATION_OUTPUT_INVALID`;
+- `LLM_TIMEOUT`;
+- `LLM_UNAVAILABLE`; and
+- `LLM_MODEL_UNAVAILABLE`.
+
+Transient Ollama failures preserve retryability. Invalid mappings and malformed
+verification output are not converted into successful or partially verified
+answers. A Phase 06 abstention is handled deterministically as
+`INSUFFICIENT_EVIDENCE` without calling the model.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `VERIFICATION_MODEL` | `llama3.2:latest` | Verification model |
+| `VERIFICATION_TEMPERATURE` | `0.0` | Deterministic review setting |
+| `VERIFICATION_MAX_OUTPUT_TOKENS` | `1200` | Review output limit |
+| `VERIFICATION_PROMPT_VERSION` | `phase07-v1` | Prompt contract identifier |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama endpoint |
+| `LLM_TIMEOUT_SECONDS` | `120` | HTTP timeout reused by the adapter |
+
+The verification model cannot be configured to the embedding model. The
+existing Ollama adapter is reused with per-call model and generation options.
+
+## Testing
+
+From `backend/`:
+
+```powershell
+python -m pytest tests/unit/verification -q
+python -m pytest tests/unit/retrieval tests/unit/generation -q
+python -m pytest -q
+python -m compileall -q app
+```
+
+Optional local model test:
+
+```powershell
+ollama serve
+ollama pull llama3.2:latest
+$env:RUN_OLLAMA_VERIFICATION_INTEGRATION = "1"
+python -m pytest tests/integration/ollama/test_real_verification.py -q
+```
+
+The integration test checks reachability and strict JSON shape only. It does
+not establish factual correctness or grounding quality.
+
+## Known limitations
+
+- Verification is model-assisted and must be evaluated for false support and
+  false contradiction cases.
+- No dedicated contradiction corpus or calibrated evaluation dataset exists
+  yet.
+- The confidence score is a transparent heuristic, not a calibrated
+  probability.
+- Persistence of verification reports and Phase 07 API routes remain pending
+  future integration work.
